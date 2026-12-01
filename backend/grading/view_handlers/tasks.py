@@ -24,6 +24,8 @@ from ..serializers import (
     TaskSerializer,
 )
 
+from decimal import Decimal, ROUND_DOWN
+
 class TaskListCreateView(generics.ListCreateAPIView):
     serializer_class = TaskSerializer
     permission_classes = [IsAuthenticated, IsMappingAdmin]
@@ -106,6 +108,52 @@ class TaskDetailView(generics.RetrieveUpdateDestroyAPIView):
         )
 
 
+def _rebalance_criterion_mappings(
+    assignment_level_id,
+    rubric_criterion_id,
+):
+    if not assignment_level_id or not rubric_criterion_id:
+        return
+
+    mappings = list(
+        TaskCriteriaMapping.objects.filter(
+            assignment_level_id=assignment_level_id,
+            rubric_criterion_id=rubric_criterion_id,
+        ).order_by(
+            "task__sequence",
+            "created_at",
+            "id",
+        )
+    )
+
+    mapping_count = len(mappings)
+
+    if mapping_count == 0:
+        return
+
+    base_weight = (
+        Decimal("100") / Decimal(mapping_count)
+    ).quantize(
+        Decimal("0.01"),
+        rounding=ROUND_DOWN,
+    )
+
+    for index, mapping in enumerate(mappings):
+        if index == mapping_count - 1:
+            previous_total = (
+                base_weight
+                * Decimal(mapping_count - 1)
+            )
+            weight = Decimal("100") - previous_total
+        else:
+            weight = base_weight
+
+        if mapping.inferred_weight != weight:
+            TaskCriteriaMapping.objects.filter(
+                id=mapping.id
+            ).update(
+                inferred_weight=weight
+            )
 
 
 class TaskCriteriaMappingListCreateView(generics.ListCreateAPIView):
@@ -123,6 +171,11 @@ class TaskCriteriaMappingListCreateView(generics.ListCreateAPIView):
         )
 
         mapping = serializer.save()
+
+        _rebalance_criterion_mappings(
+            mapping.assignment_level_id,
+            mapping.rubric_criterion_id,
+        )
 
         refresh_assignment_level_configuration_status(
             mapping.assignment_level
@@ -178,7 +231,26 @@ class TaskCriteriaMappingDetailView(
             self.request.user,
         )
 
+        old_assignment_level_id = mapping.assignment_level_id
+        old_criterion_id = mapping.rubric_criterion_id
+
         updated_mapping = serializer.save()
+
+        _rebalance_criterion_mappings(
+            old_assignment_level_id,
+            old_criterion_id,
+        )
+
+        if (
+            updated_mapping.assignment_level_id
+            != old_assignment_level_id
+            or updated_mapping.rubric_criterion_id
+            != old_criterion_id
+        ):
+            _rebalance_criterion_mappings(
+                updated_mapping.assignment_level_id,
+                updated_mapping.rubric_criterion_id,
+            )
 
         refresh_assignment_level_configuration_status(
             updated_mapping.assignment_level
@@ -191,8 +263,15 @@ class TaskCriteriaMappingDetailView(
         )
 
         level = instance.assignment_level
+        level_id = instance.assignment_level_id
+        criterion_id = instance.rubric_criterion_id
 
         instance.delete()
+
+        _rebalance_criterion_mappings(
+            level_id,
+            criterion_id,
+        )
 
         refresh_assignment_level_configuration_status(
             level
