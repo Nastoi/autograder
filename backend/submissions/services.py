@@ -317,19 +317,28 @@ def prepare_submission_file(uploaded_file):
             "The uploaded ZIP file is invalid or corrupted."
         )
 
-def extract_submission_pages(submission: LearnerSubmission) -> LearnerSubmission:
+def extract_submission_pages(
+    submission: LearnerSubmission,
+) -> LearnerSubmission:
     """
     Renders PDF pages to WebP byte streams and extracts raw text.
+
+    Pages are rendered in small batches so large PDFs do not load every
+    rendered page into memory at the same time.
+
     Saves both text and binary image data directly into the DB.
-    Includes bounds checking to prevent IndexError if page counts differ.
     """
+
     if not submission.submitted_file:
         record_submission_event(
             submission,
             stage="extraction",
             status="error",
             event_code="NO_SUBMISSION_FILE",
-            message="No file was attached to the accepted submission attempt.",
+            message=(
+                "No file was attached to the accepted "
+                "submission attempt."
+            ),
         )
         raise ValueError("No file attached to this submission.")
 
@@ -344,63 +353,147 @@ def extract_submission_pages(submission: LearnerSubmission) -> LearnerSubmission
     pdf_path = submission.submitted_file.path
 
     content_sha256 = _sha256_file(pdf_path)
+
     if submission.content_sha256 != content_sha256:
         submission.content_sha256 = content_sha256
         submission.save(update_fields=["content_sha256"])
 
+    # Remove any previously extracted pages before rebuilding them.
     submission.pages.all().delete()
 
     try:
-        images = convert_from_path(pdf_path, dpi=200, fmt="webp")
+        # Keep PDF rendering memory bounded.
+        #
+        # Previously convert_from_path() rendered the entire PDF at once.
+        # For large PDFs this could consume several GB of RAM.
+        #
+        # Rendering 10 pages at a time keeps memory usage predictable while
+        # preserving the exact same SubmissionPage records used downstream.
+        render_batch_size = 10
 
         with pdfplumber.open(pdf_path) as pdf:
-            for index, page_image in enumerate(images):
-                page_number = index + 1
-                extracted_text = ""
+            page_count = len(pdf.pages)
 
-                if index < len(pdf.pages):
-                    extracted_text = pdf.pages[index].extract_text() or ""
-                    extracted_text = extracted_text.replace("\x00", "")
-
-                image_buffer = io.BytesIO()
-                page_image.save(image_buffer, format="WEBP")
-                raw_image_bytes = image_buffer.getvalue()
-
-                SubmissionPage.objects.create(
-                    submission=submission,
-                    page_number=page_number,
-                    extracted_text=extracted_text.strip(),
-                    image_data=raw_image_bytes,
-                    image_mime_type="image/webp",
+            for first_page in range(
+                1,
+                page_count + 1,
+                render_batch_size,
+            ):
+                last_page = min(
+                    first_page + render_batch_size - 1,
+                    page_count,
                 )
 
-        submission.status = LearnerSubmission.Status.PROCESSING
-        submission.page_count = len(images)
-        submission.save(update_fields=["status", "page_count"])
+                images = convert_from_path(
+                    pdf_path,
+                    dpi=200,
+                    fmt="webp",
+                    first_page=first_page,
+                    last_page=last_page,
+                )
+
+                try:
+                    for offset, page_image in enumerate(images):
+                        page_number = first_page + offset
+                        page_index = page_number - 1
+
+                        extracted_text = ""
+
+                        if page_index < page_count:
+                            extracted_text = (
+                                pdf.pages[page_index].extract_text()
+                                or ""
+                            )
+                            extracted_text = extracted_text.replace(
+                                "\x00",
+                                "",
+                            )
+
+                        image_buffer = io.BytesIO()
+
+                        try:
+                            page_image.save(
+                                image_buffer,
+                                format="WEBP",
+                            )
+
+                            raw_image_bytes = (
+                                image_buffer.getvalue()
+                            )
+                        finally:
+                            image_buffer.close()
+
+                        SubmissionPage.objects.create(
+                            submission=submission,
+                            page_number=page_number,
+                            extracted_text=(
+                                extracted_text.strip()
+                            ),
+                            image_data=raw_image_bytes,
+                            image_mime_type="image/webp",
+                        )
+
+                finally:
+                    # Explicitly release PIL image memory after each batch.
+                    for page_image in images:
+                        try:
+                            page_image.close()
+                        except Exception:
+                            pass
+
+                    del images
+
+        submission.status = (
+            LearnerSubmission.Status.PROCESSING
+        )
+
+        # IMPORTANT:
+        # Do not use len(images) here anymore.
+        # `images` now only represents one render batch.
+        submission.page_count = page_count
+
+        submission.save(
+            update_fields=[
+                "status",
+                "page_count",
+            ]
+        )
 
         record_submission_event(
             submission,
             stage="extraction",
             status="success",
             event_code="PDF_EXTRACTION_COMPLETED",
-            message="PDF pages were rendered and extracted successfully.",
-            details={"pages_extracted": len(images)},
+            message=(
+                "PDF pages were rendered and "
+                "extracted successfully."
+            ),
+            details={
+                "pages_extracted": page_count,
+            },
         )
+
         return submission
+
     except Exception as exc:
         submission.status = LearnerSubmission.Status.ERROR
         submission.save(update_fields=["status"])
+
         record_submission_event(
             submission,
             stage="extraction",
             status="error",
             event_code="PDF_EXTRACTION_ERROR",
-            message="The submitted PDF could not be fully prepared for grading.",
+            message=(
+                "The submitted PDF could not be fully "
+                "prepared for grading."
+            ),
             details={
                 "error_type": type(exc).__name__,
                 "error_message": str(exc),
             },
         )
+
         raise
 
 def run_ai_grading(submission):
