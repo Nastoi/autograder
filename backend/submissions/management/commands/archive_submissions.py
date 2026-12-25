@@ -1,25 +1,23 @@
 import hashlib
+import logging
+import re
 from datetime import timedelta
 from pathlib import Path
 
 from django.core.management.base import BaseCommand, CommandError
+from django.db.models import OuterRef, Q, Subquery
 from django.utils import timezone
 
 from submissions.blob_archive import (
-    ensure_bytes_uploaded,
     ensure_file_uploaded,
+    get_container_client,
 )
 from submissions.models import LearnerSubmission
 
-from django.db.models import OuterRef, Subquery
-
-import pdfplumber
-
-import logging
 
 class Command(BaseCommand):
     help = (
-        "Archive eligible completed submissions to Azure Blob. "
+        "Archive the latest eligible submission PDFs to Azure Blob. "
         "Dry-run by default. Does not delete local data."
     )
 
@@ -41,18 +39,73 @@ class Command(BaseCommand):
 
         return digest.hexdigest()
 
+    def _verify_archived_pdf(self, submission):
+        blob_name = submission.archive_blob_name
+
+        match = re.fullmatch(
+            r"files/([0-9a-f]{64})\.pdf",
+            blob_name,
+        )
+
+        if not match:
+            raise RuntimeError(
+                "Invalid archived PDF reference."
+            )
+
+        expected_sha256 = match.group(1)
+
+        if (
+            submission.content_sha256
+            and submission.content_sha256 != expected_sha256
+        ):
+            raise RuntimeError(
+                "Archived PDF hash does not match "
+                "the submission record."
+            )
+
+        blob = get_container_client().get_blob_client(
+            blob_name
+        )
+
+        props = blob.get_blob_properties()
+
+        digest = hashlib.sha256()
+        downloaded_size = 0
+
+        for chunk in blob.download_blob().chunks():
+            digest.update(chunk)
+            downloaded_size += len(chunk)
+
+        if downloaded_size != props.size:
+            raise RuntimeError(
+                "Archived PDF size verification failed."
+            )
+
+        if digest.hexdigest() != expected_sha256:
+            raise RuntimeError(
+                "Archived PDF content verification failed."
+            )
+
+        return blob_name
+
     def handle(self, *args, **options):
-        logging.getLogger("azure").setLevel(logging.WARNING)
+        logging.getLogger("azure").setLevel(
+            logging.WARNING
+        )
+
         cutoff = timezone.localdate() - timedelta(days=7)
         upload = options["upload"]
         limit = options["limit"]
 
         if limit is not None and limit <= 0:
-            raise CommandError("--limit must be greater than zero.")
+            raise CommandError(
+                "--limit must be greater than zero."
+            )
 
         if upload and limit is None:
             raise CommandError(
-                "An explicit --limit is required for archive uploads."
+                "An explicit --limit is required "
+                "for archive uploads."
             )
 
         latest_attempt_id = (
@@ -86,7 +139,9 @@ class Command(BaseCommand):
 
         if options["cohort_code"]:
             queryset = queryset.filter(
-                context__cohort__cohort_code=options["cohort_code"]
+                context__cohort__cohort_code=options[
+                    "cohort_code"
+                ]
             )
 
         if options["submission_id"]:
@@ -94,9 +149,19 @@ class Command(BaseCommand):
                 id=options["submission_id"]
             )
 
-        without_pdf = queryset.filter(submitted_file="").count()
+        no_pdf_reference = (
+            (
+                Q(submitted_file="")
+                | Q(submitted_file__isnull=True)
+            )
+            & Q(archive_blob_name="")
+        )
 
-        queryset = queryset.exclude(submitted_file="")
+        without_pdf = queryset.filter(
+            no_pdf_reference
+        ).count()
+
+        queryset = queryset.exclude(no_pdf_reference)
 
         if limit is not None:
             queryset = queryset[:limit]
@@ -104,21 +169,22 @@ class Command(BaseCommand):
         self.stdout.write(
             f"Archive cutoff cohort end date: {cutoff}"
         )
+
         self.stdout.write(
             f"Mode: {'UPLOAD' if upload else 'DRY-RUN'}"
         )
+
         self.stdout.write(
             f"Candidate submissions: {queryset.count()}"
         )
+
         self.stdout.write(
-            f"Excluded submissions without retained PDF: {without_pdf}"
+            f"Excluded submissions without PDF references: "
+            f"{without_pdf}"
         )
 
         processed = 0
         verified = 0
-        pdf_count = 0
-        page_count = 0
-        images_not_retained = 0
         failures = 0
 
         for submission in queryset.iterator(chunk_size=10):
@@ -135,176 +201,77 @@ class Command(BaseCommand):
 
             try:
                 file_name = submission.submitted_file.name
-                local_path = submission.submitted_file.path
 
-                if not Path(local_path).is_file():
-                    raise RuntimeError(
-                        "Retained PDF is missing locally."
-                    )
-
-                sha256 = self._sha256_file(local_path)
-
-                if (
-                    submission.content_sha256
-                    and submission.content_sha256 != sha256
-                ):
-                    raise RuntimeError(
-                        "Local PDF content hash does not match "
-                        "the submission record."
-                    )
-
-                blob_name = f"files/{sha256}.pdf"
-
-                if (
-                    submission.archive_blob_name
-                    and submission.archive_blob_name != blob_name
-                ):
-                    raise RuntimeError(
-                        "Existing PDF archive reference does not match."
-                    )
-
-                pages = (
-                    submission.pages
-                    .only(
-                        "id",
-                        "submission_id",
-                        "page_number",
-                        "image_data",
-                        "image_mime_type",
-                        "archive_blob_name",
-                    )
-                    .order_by("page_number")
+                local_path = (
+                    submission.submitted_file.path
+                    if submission.submitted_file
+                    else None
                 )
 
-                with pdfplumber.open(local_path) as pdf:
-                    actual_pdf_page_count = len(pdf.pages)
-
-                expected_page_rows = list(
-                    pages.values_list("id", "page_number")
-                )
-
-                expected_page_ids = [
-                    page_id
-                    for page_id, _ in expected_page_rows
-                ]
-
-                expected_page_numbers = [
-                    page_number
-                    for _, page_number in expected_page_rows
-                ]
-
-                if actual_pdf_page_count <= 0:
-                    raise RuntimeError(
-                        "PDF contains no valid pages."
-                    )
-
-                if expected_page_numbers != list(
-                    range(1, actual_pdf_page_count + 1)
-                ):
-                    self.stdout.write(
-                        self.style.WARNING(
-                            f"PDF contains {actual_pdf_page_count} pages, "
-                            f"but {len(expected_page_numbers)} page records "
-                            "are retained. Archiving existing data only."
-                        )
-                    )
-
-                if submission.page_count != actual_pdf_page_count:
-                    self.stdout.write(
-                        self.style.WARNING(
-                            f"Stored page_count={submission.page_count}; "
-                            f"actual PDF pages={actual_pdf_page_count}. "
-                            "Using verified PDF page count."
-                        )
-                    )
-
-                ensure_file_uploaded(
-                    blob_name,
-                    local_path,
-                    "application/pdf",
-                )
-
-                pdf_count += 1
-
-                for page in pages.iterator(chunk_size=5):
-                    if not page.image_data:
-                        if page.archive_blob_name:
-                            raise RuntimeError(
-                                f"Page {page.page_number} has an existing "
-                                "archive reference but no local image "
-                                "available for verification."
-                            )
-
-                        self.stdout.write(
-                            f"  Page {page.page_number}: "
-                            "No retained local image. Skipped."
-                        )
-                        images_not_retained += 1
-                        continue
-
-                    image_blob_name = (
-                        f"pages/{submission.id}/{page.id}.webp"
-                    )
+                if local_path and Path(local_path).is_file():
+                    sha256 = self._sha256_file(local_path)
 
                     if (
-                        page.archive_blob_name
-                        and page.archive_blob_name != image_blob_name
+                        submission.content_sha256
+                        and submission.content_sha256 != sha256
                     ):
                         raise RuntimeError(
-                            "Existing page archive reference "
+                            "Local PDF content hash does not "
+                            "match the submission record."
+                        )
+
+                    blob_name = f"files/{sha256}.pdf"
+
+                    if (
+                        submission.archive_blob_name
+                        and submission.archive_blob_name
+                        != blob_name
+                    ):
+                        raise RuntimeError(
+                            "Existing PDF archive reference "
                             "does not match."
                         )
 
-                    ensure_bytes_uploaded(
-                        image_blob_name,
-                        bytes(page.image_data),
-                        page.image_mime_type or "image/webp",
+                    ensure_file_uploaded(
+                        blob_name,
+                        local_path,
+                        "application/pdf",
                     )
 
-                    updated = submission.pages.filter(
-                        id=page.id,
-                        image_data=page.image_data,
-                    ).update(
-                        archive_blob_name=image_blob_name
-                    )
-
-                    if updated != 1:
+                    if self._sha256_file(local_path) != sha256:
                         raise RuntimeError(
-                            "Page changed during archiving."
+                            "PDF changed during archiving."
                         )
 
-                    page_count += 1
-
-                if self._sha256_file(local_path) != sha256:
-                    raise RuntimeError(
-                        "PDF changed during archiving."
+                elif submission.archive_blob_name:
+                    blob_name = self._verify_archived_pdf(
+                        submission
                     )
 
-                current_page_ids = list(
-                    submission.pages
-                    .order_by("page_number")
-                    .values_list("id", flat=True)
-                )
-
-                if current_page_ids != expected_page_ids:
+                else:
                     raise RuntimeError(
-                        "Submission pages changed during archiving."
+                        "Retained PDF could not be found."
                     )
 
-                if not LearnerSubmission.objects.filter(
-                    id=submission.id,
-                ).filter(
-                    id=Subquery(latest_attempt_id),
-                ).exists():
+                if not (
+                    LearnerSubmission.objects
+                    .filter(id=submission.id)
+                    .filter(id=Subquery(latest_attempt_id))
+                    .exists()
+                ):
                     raise RuntimeError(
-                        "A newer submission was accepted during archiving."
+                        "A newer submission was accepted "
+                        "during archiving."
                     )
 
                 updated = LearnerSubmission.objects.filter(
                     id=submission.id,
                     status=LearnerSubmission.Status.COMPLETED,
                     submitted_file=file_name,
-                    page_count=submission.page_count,
+                    archive_blob_name=(
+                        submission.archive_blob_name
+                    ),
+                    archive_verified_at__isnull=True,
                     context__cohort__end_date__lte=cutoff,
                 ).update(
                     archive_blob_name=blob_name,
@@ -319,7 +286,9 @@ class Command(BaseCommand):
                 verified += 1
 
                 self.stdout.write(
-                    self.style.SUCCESS("  Archive verified")
+                    self.style.SUCCESS(
+                        "  PDF archive verified"
+                    )
                 )
 
             except Exception as exc:
@@ -334,18 +303,16 @@ class Command(BaseCommand):
 
         self.stdout.write("")
         self.stdout.write(f"Processed: {processed}")
-        self.stdout.write(f"Verified submissions: {verified}")
-        self.stdout.write(f"Verified PDFs: {pdf_count}")
-        self.stdout.write(f"Verified page images: {page_count}")
+        self.stdout.write(
+            f"Verified PDF archives: {verified}"
+        )
         self.stdout.write(f"Failures: {failures}")
+
         self.stdout.write(
             "No local files or database image data were deleted."
-        )
-        self.stdout.write(
-            f"Page images not retained locally: {images_not_retained}"
         )
 
         if failures:
             raise CommandError(
-                "One or more submissions could not be archived."
+                "One or more PDFs could not be archived."
             )
