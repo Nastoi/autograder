@@ -1,5 +1,6 @@
 
 from django.http import FileResponse
+from submissions.blob_archive import download_blob_to_file
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -739,6 +740,7 @@ class InstructorSubmissionOverrideView(
                     if source_submission.submitted_file
                     else ""
                 ),
+                archive_blob_name=source_submission.archive_blob_name,
                 original_filename=source_submission.original_filename,
                 attempt_number=source_submission.attempt_number + 1,
                 status=LearnerSubmission.Status.COMPLETED,
@@ -1064,14 +1066,34 @@ class InstructorSubmissionDownloadView(
         try:
             file_handle = submission.submitted_file.open("rb")
         except (FileNotFoundError, OSError):
-            return Response(
-                {
-                    "detail": (
-                        "The latest submission file could not be found."
-                    )
-                },
-                status=status.HTTP_404_NOT_FOUND,
-            )
+            if not submission.archive_blob_name:
+                return Response(
+                    {
+                        "detail": (
+                            "The latest submission file could not be found."
+                        )
+                    },
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            try:
+                file_handle = download_blob_to_file(
+                    submission.archive_blob_name
+                )
+            except Exception:
+                logger.exception(
+                    "Unable to read archived submission %s from Blob",
+                    submission.id,
+                )
+                return Response(
+                    {
+                        "detail": (
+                            "The archived submission file could not "
+                            "be retrieved."
+                        )
+                    },
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
 
         return FileResponse(
             file_handle,

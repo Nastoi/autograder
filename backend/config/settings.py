@@ -55,7 +55,6 @@ INSTALLED_APPS = [
     'debug_toolbar',
     'accounts',
     'courses',
-    'assignments',
     'submissions',
     'grading',
     'lms',
@@ -82,7 +81,7 @@ REST_FRAMEWORK = {
     ],
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
-    "PAGE_SIZE": 50,
+    "PAGE_SIZE": 25,
 }
 
 SPECTACULAR_SETTINGS = {
@@ -147,8 +146,12 @@ CACHES = {
 }
 
 # Session Cache (use Redis)
-SESSION_ENGINE = 'django.contrib.sessions.backends.cache'
+SESSION_ENGINE = "django.contrib.sessions.backends.cached_db"
 SESSION_CACHE_ALIAS = 'default'
+
+SESSION_COOKIE_AGE = 60 * 60 * 24 * 14
+SESSION_SAVE_EVERY_REQUEST = True
+SESSION_EXPIRE_AT_BROWSER_CLOSE = False
 
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 OPENAI_API_MODEL = os.environ.get(
@@ -271,3 +274,109 @@ INTERNAL_IPS = [
 if os.environ.get('DJANGO_ENV') == 'test':
     DATABASES['default']['NAME'] = 'test_' + os.environ.get("POSTGRES_DB", "autograder")
     CACHES['default']['LOCATION'] = 'redis://localhost:6379/1'
+
+
+CELERY_BROKER_URL = os.environ.get(
+    "CELERY_BROKER_URL",
+    "redis://redis:6379/2",
+)
+
+CELERY_RESULT_BACKEND = os.environ.get(
+    "CELERY_RESULT_BACKEND",
+    "redis://redis:6379/2",
+)
+
+CELERY_TASK_TRACK_STARTED = True
+
+CELERY_TASK_SOFT_TIME_LIMIT = 60 * 10   # 10 minutes
+CELERY_TASK_TIME_LIMIT = 60 * 12        # hard kill at 12 minutes
+
+
+# Azure Blob archive storage.
+# Active submissions remain on local filesystem storage.
+
+AZURE_BLOB_CONNECTION_STRING = os.environ.get(
+    "AZURE_BLOB_CONNECTION_STRING",
+    "",
+).strip()
+
+AZURE_BLOB_CONTAINER_NAME = os.environ.get(
+    "AZURE_BLOB_CONTAINER_NAME",
+    "",
+).strip()
+
+AZURE_BLOB_ACCESS_TIER = os.environ.get(
+    "AZURE_BLOB_ACCESS_TIER",
+    "Cool",
+)
+
+
+# Portal-readable application logs. These are fixed application log files,
+# not Docker daemon access. Rotating handlers prevent unbounded disk growth.
+LOG_DIR = BASE_DIR / "logs"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "filters": {
+        "skip_portal_log_requests": {
+            "()": "config.logging_filters.SkipPortalLogRequests",
+        },
+    },
+    "formatters": {
+        "portal": {
+            "format": "{asctime} {levelname:<8} {name} {message}",
+            "style": "{",
+        },
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "formatter": "portal",
+        },
+        "backend_file": {
+            "class": "logging.handlers.RotatingFileHandler",
+            "filters": ["skip_portal_log_requests"],
+            "filename": LOG_DIR / "backend.log",
+            "maxBytes": 5 * 1024 * 1024,
+            "backupCount": 3,
+            "formatter": "portal",
+            "encoding": "utf-8",
+        },
+        "celery_file": {
+            "class": "logging.handlers.RotatingFileHandler",
+            "filename": LOG_DIR / "celery.log",
+            "maxBytes": 5 * 1024 * 1024,
+            "backupCount": 3,
+            "formatter": "portal",
+            "encoding": "utf-8",
+        },
+        "error_file": {
+            "class": "logging.handlers.RotatingFileHandler",
+            "filename": LOG_DIR / "error.log",
+            "level": "ERROR",
+            "maxBytes": 5 * 1024 * 1024,
+            "backupCount": 3,
+            "formatter": "portal",
+            "encoding": "utf-8",
+        },
+    },
+    "root": {
+        "handlers": ["console", "backend_file", "error_file"],
+        "level": "INFO",
+    },
+    "loggers": {
+        # Task lifecycle messages get their own focused log.
+        "submissions.tasks": {
+            "handlers": ["console", "celery_file", "error_file"],
+            "level": "INFO",
+            "propagate": False,
+        },
+        "django.server": {
+            "handlers": ["console", "backend_file", "error_file"],
+            "level": "INFO",
+            "propagate": False,
+        },
+    },
+}

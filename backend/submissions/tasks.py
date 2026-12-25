@@ -118,7 +118,13 @@ def grade_submission_task(
             submission = run_ai_grading(submission)
 
         except ValueError as exc:
-            if "AI returned incorrect evaluation pairs" not in str(exc):
+            if not any(
+                marker in str(exc)
+                for marker in (
+                    "AI returned incorrect evaluation pairs",
+                    "AI returned incorrect task evaluations",
+                )
+            ):
                 raise
 
             logger.warning(

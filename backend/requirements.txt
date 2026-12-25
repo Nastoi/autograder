@@ -39,3 +39,4 @@ celery==5.5.3
 PyJWT[crypto]
 requests
 gunicorn
+azure-storage-blob>=12,<13

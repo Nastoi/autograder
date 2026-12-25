@@ -162,14 +162,22 @@ def clean_up_submission_files(
         submission.pages.all().delete()
 
         if submission.submitted_file:
-            submission.submitted_file.delete(
-                save=False,
+            file_name = submission.submitted_file.name
+
+            is_shared = (
+                LearnerSubmission.objects
+                .exclude(id=submission.id)
+                .filter(submitted_file=file_name)
+                .exists()
             )
+
+            if not is_shared:
+                submission.submitted_file.delete(
+                    save=False,
+                )
 
             submission.submitted_file = ""
 
             submission.save(
-                update_fields=[
-                    "submitted_file",
-                ]
+                update_fields=["submitted_file"]
             )

@@ -105,6 +105,19 @@ class LearnerSubmission(models.Model):
         upload_to="submissions/%Y/%m/%d/",
     )
 
+    # Cold/cool archive reference. The submitted_file name is retained so
+    # existing submission history continues to work after local archival.
+    archive_blob_name = models.CharField(
+        max_length=1024,
+        blank=True,
+        default="",
+        db_default="",
+    )
+    archive_verified_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
     original_filename = models.CharField(max_length=255)
 
     # Permanent fingerprints retained even after the uploaded PDF/page rows
@@ -314,6 +327,15 @@ class SubmissionPage(models.Model):
     # Store binary WebP image directly in Postgres bytea column
     image_data = models.BinaryField(null=True, blank=True)
     image_mime_type = models.CharField(max_length=50, default="image/webp")
+
+    # Blob copy of image_data. image_data remains populated during the
+    # initial non-destructive rollout.
+    archive_blob_name = models.CharField(
+        max_length=1024,
+        blank=True,
+        default="",
+        db_default="",
+    )
 
     created_at = models.DateTimeField(auto_now_add=True)
 

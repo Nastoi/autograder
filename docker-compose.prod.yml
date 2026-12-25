@@ -25,7 +25,7 @@ services:
       "
 
     volumes: !override
-      - media_data:/app/media
+      - /data/autograder/media:/app/media
       - static_data:/app/staticfiles
 
     ports: !override
