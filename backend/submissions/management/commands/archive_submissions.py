@@ -14,6 +14,7 @@ from submissions.blob_archive import (
 )
 from submissions.models import LearnerSubmission
 
+from submissions.blob_archive import archive_job_lock
 
 class Command(BaseCommand):
     help = (
@@ -88,6 +89,7 @@ class Command(BaseCommand):
 
         return blob_name
 
+    @archive_job_lock()
     def handle(self, *args, **options):
         logging.getLogger("azure").setLevel(
             logging.WARNING

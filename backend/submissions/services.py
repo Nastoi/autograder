@@ -30,6 +30,11 @@ from pathlib import Path
 
 from django.core.files.base import ContentFile
 
+from contextlib import contextmanager
+from tempfile import TemporaryDirectory
+
+from .blob_archive import get_container_client
+
 MAX_EXTRACTED_PDF_SIZE = 50 * 1024 * 1024
 
 SCORE_CONSISTENCY_THRESHOLD = 5.0
@@ -317,8 +322,87 @@ def prepare_submission_file(uploaded_file):
             "The uploaded ZIP file is invalid or corrupted."
         )
 
+@contextmanager
+def _submission_pdf_path(submission):
+    if submission.submitted_file:
+        local_path = submission.submitted_file.path
+
+        if Path(local_path).is_file():
+            yield local_path
+            return
+
+    if not submission.archive_blob_name:
+        raise FileNotFoundError(
+            "The retained submission PDF could not be found."
+        )
+
+    with TemporaryDirectory(
+        prefix="autograder-pdf-"
+    ) as temporary_directory:
+
+        pdf_path = (
+            Path(temporary_directory) / "submission.pdf"
+        )
+
+        blob = get_container_client().get_blob_client(
+            submission.archive_blob_name
+        )
+
+        digest = hashlib.sha256()
+
+        with pdf_path.open("wb") as handle:
+            for chunk in blob.download_blob().chunks():
+                handle.write(chunk)
+                digest.update(chunk)
+
+        content_sha256 = digest.hexdigest()
+
+        if (
+            submission.archive_blob_name
+            != f"files/{content_sha256}.pdf"
+        ):
+            raise RuntimeError(
+                "Archived PDF content verification failed."
+            )
+
+        if (
+            submission.content_sha256
+            and submission.content_sha256 != content_sha256
+        ):
+            raise RuntimeError(
+                "Archived PDF does not match "
+                "the submission content hash."
+            )
+
+        yield str(pdf_path)
+
 def extract_submission_pages(
     submission: LearnerSubmission,
+) -> LearnerSubmission:
+    if (
+        not submission.submitted_file
+        and not submission.archive_blob_name
+    ):
+        record_submission_event(
+            submission,
+            stage="extraction",
+            status="error",
+            event_code="NO_SUBMISSION_FILE",
+            message="No retained submission PDF is available.",
+        )
+        raise ValueError(
+            "No file attached to this submission."
+        )
+
+    with _submission_pdf_path(submission) as pdf_path:
+        return _extract_submission_pages_from_path(
+            submission,
+            pdf_path,
+        )
+
+def _extract_submission_pages_from_path(
+    submission: LearnerSubmission,
+    pdf_path: str,
 ) -> LearnerSubmission:
     """
     Renders PDF pages to WebP byte streams and extracts raw text.
@@ -329,7 +413,7 @@ def extract_submission_pages(
     Saves both text and binary image data directly into the DB.
     """
 
-    if not submission.submitted_file:
+    if not submission.submitted_file and not submission.archive_blob_name:
         record_submission_event(
             submission,
             stage="extraction",
@@ -349,8 +433,6 @@ def extract_submission_pages(
         event_code="PDF_EXTRACTION_STARTED",
         message="PDF page rendering and text extraction started.",
     )
-
-    pdf_path = submission.submitted_file.path
 
     content_sha256 = _sha256_file(pdf_path)
 

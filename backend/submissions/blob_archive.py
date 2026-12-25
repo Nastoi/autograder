@@ -12,6 +12,10 @@ from azure.storage.blob import (
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 
+from contextlib import contextmanager
+
+from django.db import connection
+from django.core.management.base import CommandError
 
 def get_container_client():
     connection_string = settings.AZURE_BLOB_CONNECTION_STRING
@@ -134,3 +138,30 @@ def download_blob_to_file(blob_name):
     except Exception:
         temporary_file.close()
         raise
+
+
+@contextmanager
+def archive_job_lock():
+    lock_id = 61720304
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT pg_try_advisory_lock(%s)",
+            [lock_id],
+        )
+        acquired = cursor.fetchone()[0]
+
+    if not acquired:
+        raise CommandError(
+            "Another archive or PDF cleanup job is running."
+        )
+
+    try:
+        yield
+
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT pg_advisory_unlock(%s)",
+                [lock_id],
+            )
