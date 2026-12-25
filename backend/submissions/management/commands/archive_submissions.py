@@ -13,6 +13,10 @@ from submissions.models import LearnerSubmission
 
 from django.db.models import OuterRef, Subquery
 
+import pdfplumber
+
+import logging
+
 class Command(BaseCommand):
     help = (
         "Archive eligible completed submissions to Azure Blob. "
@@ -38,6 +42,7 @@ class Command(BaseCommand):
         return digest.hexdigest()
 
     def handle(self, *args, **options):
+        logging.getLogger("azure").setLevel(logging.WARNING)
         cutoff = timezone.localdate() - timedelta(days=7)
         upload = options["upload"]
         limit = options["limit"]
@@ -157,14 +162,6 @@ class Command(BaseCommand):
                         "Existing PDF archive reference does not match."
                     )
 
-                ensure_file_uploaded(
-                    blob_name,
-                    local_path,
-                    "application/pdf",
-                )
-
-                pdf_count += 1
-
                 pages = (
                     submission.pages
                     .only(
@@ -178,15 +175,55 @@ class Command(BaseCommand):
                     .order_by("page_number")
                 )
 
-                expected_page_ids = list(
-                    pages.values_list("id", flat=True)
+                with pdfplumber.open(local_path) as pdf:
+                    actual_pdf_page_count = len(pdf.pages)
+
+                expected_page_rows = list(
+                    pages.values_list("id", "page_number")
                 )
 
-                if len(expected_page_ids) != submission.page_count:
+                expected_page_ids = [
+                    page_id
+                    for page_id, _ in expected_page_rows
+                ]
+
+                expected_page_numbers = [
+                    page_number
+                    for _, page_number in expected_page_rows
+                ]
+
+                if actual_pdf_page_count <= 0:
                     raise RuntimeError(
-                        "Stored page count does not match "
-                        "submission page records."
+                        "PDF contains no valid pages."
                     )
+
+                if expected_page_numbers != list(
+                    range(1, actual_pdf_page_count + 1)
+                ):
+                    self.stdout.write(
+                        self.style.WARNING(
+                            f"PDF contains {actual_pdf_page_count} pages, "
+                            f"but {len(expected_page_numbers)} page records "
+                            "are retained. Archiving existing data only."
+                        )
+                    )
+
+                if submission.page_count != actual_pdf_page_count:
+                    self.stdout.write(
+                        self.style.WARNING(
+                            f"Stored page_count={submission.page_count}; "
+                            f"actual PDF pages={actual_pdf_page_count}. "
+                            "Using verified PDF page count."
+                        )
+                    )
+
+                ensure_file_uploaded(
+                    blob_name,
+                    local_path,
+                    "application/pdf",
+                )
+
+                pdf_count += 1
 
                 for page in pages.iterator(chunk_size=5):
                     if not page.image_data:
