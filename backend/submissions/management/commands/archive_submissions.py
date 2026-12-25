@@ -118,6 +118,7 @@ class Command(BaseCommand):
         verified = 0
         pdf_count = 0
         page_count = 0
+        images_not_retained = 0
         failures = 0
 
         for submission in queryset.iterator(chunk_size=10):
@@ -227,10 +228,19 @@ class Command(BaseCommand):
 
                 for page in pages.iterator(chunk_size=5):
                     if not page.image_data:
-                        raise RuntimeError(
-                            f"Page {page.page_number} "
-                            "has no local image data."
+                        if page.archive_blob_name:
+                            raise RuntimeError(
+                                f"Page {page.page_number} has an existing "
+                                "archive reference but no local image "
+                                "available for verification."
+                            )
+
+                        self.stdout.write(
+                            f"  Page {page.page_number}: "
+                            "No retained local image. Skipped."
                         )
+                        images_not_retained += 1
+                        continue
 
                     image_blob_name = (
                         f"pages/{submission.id}/{page.id}.webp"
@@ -330,6 +340,9 @@ class Command(BaseCommand):
         self.stdout.write(f"Failures: {failures}")
         self.stdout.write(
             "No local files or database image data were deleted."
+        )
+        self.stdout.write(
+            f"Page images not retained locally: {images_not_retained}"
         )
 
         if failures:
