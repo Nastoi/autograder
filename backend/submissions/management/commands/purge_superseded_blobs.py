@@ -19,6 +19,7 @@ from submissions.blob_archive import (
 )
 from submissions.models import LearnerSubmission
 
+from submissions.archive_policy import ARCHIVABLE_STATUSES
 
 class Command(BaseCommand):
     help = (
@@ -155,18 +156,12 @@ class Command(BaseCommand):
             )
             .exclude(id=F("latest_id"))
             .filter(
-                latest_status=(
-                    LearnerSubmission.Status.COMPLETED
-                ),
+                latest_status__in=ARCHIVABLE_STATUSES,
                 latest_verified_at__isnull=False,
             )
             .exclude(latest_blob_name="")
-            .exclude(
-                status__in=[
-                    LearnerSubmission.Status.UPLOADED,
-                    LearnerSubmission.Status.PROCESSING,
-                    LearnerSubmission.Status.MANUAL_REVIEW,
-                ]
+            .filter(
+                status__in=ARCHIVABLE_STATUSES
             )
             .order_by("submitted_at", "id")
         )
@@ -226,14 +221,34 @@ class Command(BaseCommand):
                     continue
 
                 with transaction.atomic():
-                    references = list(
-                        LearnerSubmission.objects
-                        .select_for_update()
-                        .filter(
+                    reference_queryset = (
+                        LearnerSubmission.objects.filter(
                             archive_blob_name=old_blob_name
                         )
                         .order_by("id")
                     )
+
+                    references = list(
+                        reference_queryset.select_for_update(
+                            of=("self",),
+                            skip_locked=True,
+                        )
+                    )
+
+                    locked_ids = {
+                        ref.id for ref in references
+                    }
+
+                    if locked_ids != set(
+                        reference_queryset.values_list(
+                            "id", flat=True
+                        )
+                    ):
+                        skipped += 1
+                        self.stdout.write(
+                            "  Blob references are busy. Skipped."
+                        )
+                        continue
 
                     current = next(
                         (
@@ -248,30 +263,39 @@ class Command(BaseCommand):
                         skipped += 1
                         continue
 
-                    if current.status in (
-                        LearnerSubmission.Status.UPLOADED,
-                        LearnerSubmission.Status.PROCESSING,
-                        LearnerSubmission.Status.MANUAL_REVIEW,
-                    ):
+                    if current.status not in ARCHIVABLE_STATUSES:
                         skipped += 1
                         continue
 
-                    latest = (
-                        LearnerSubmission.objects
-                        .select_for_update(of=("self",))
-                        .filter(
+                    latest_group = (
+                        LearnerSubmission.objects.filter(
                             learner_id=current.learner_id,
                             context__cohort_id=(
                                 current.context.cohort_id
                             ),
                             assignment_level__assignment_id=(
-                                current.assignment_level
-                                .assignment_id
+                                current.assignment_level.assignment_id
                             ),
                         )
                         .order_by(
                             "-attempt_number",
                             "-submitted_at",
+                        )
+                    )
+
+                    latest_id = latest_group.values_list(
+                        "id", flat=True
+                    ).first()
+
+                    if latest_id is None:
+                        skipped += 1
+                        continue
+
+                    latest = (
+                        latest_group.filter(id=latest_id)
+                        .select_for_update(
+                            of=("self",),
+                            skip_locked=True,
                         )
                         .first()
                     )
@@ -279,8 +303,7 @@ class Command(BaseCommand):
                     if (
                         latest is None
                         or latest.id == current.id
-                        or latest.status
-                        != LearnerSubmission.Status.COMPLETED
+                        or latest.status not in ARCHIVABLE_STATUSES
                         or not latest.archive_blob_name
                         or not latest.archive_verified_at
                         or latest.context.cohort.end_date is None
@@ -290,13 +313,35 @@ class Command(BaseCommand):
                         continue
 
                     if (
-                        latest.requires_faculty_approval
+                        latest.status
+                        == LearnerSubmission.Status.COMPLETED
+                        and latest.requires_faculty_approval
                         and not latest.faculty_approved_at
                     ):
                         skipped += 1
                         continue
 
                     self._verify_replacement(latest)
+
+                    if latest_group.values_list(
+                        "id", flat=True
+                    ).first() != latest.id:
+                        skipped += 1
+                        self.stdout.write(
+                            "  Latest attempt changed. Skipped."
+                        )
+                        continue
+
+                    if locked_ids != set(
+                        reference_queryset.values_list(
+                            "id", flat=True
+                        )
+                    ):
+                        skipped += 1
+                        self.stdout.write(
+                            "  Blob references changed. Skipped."
+                        )
+                        continue
 
                     other_references = (
                         LearnerSubmission.objects.filter(

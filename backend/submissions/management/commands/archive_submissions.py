@@ -15,6 +15,7 @@ from submissions.blob_archive import (
 from submissions.models import LearnerSubmission
 
 from submissions.blob_archive import archive_job_lock
+from submissions.archive_policy import ARCHIVABLE_STATUSES
 
 class Command(BaseCommand):
     help = (
@@ -133,7 +134,7 @@ class Command(BaseCommand):
             .filter(
                 id=Subquery(latest_attempt_id),
                 context__cohort__end_date__lte=cutoff,
-                status=LearnerSubmission.Status.COMPLETED,
+                status__in=ARCHIVABLE_STATUSES,
                 archive_verified_at__isnull=True,
             )
             .order_by("submitted_at", "id")
@@ -267,8 +268,11 @@ class Command(BaseCommand):
                     )
 
                 updated = LearnerSubmission.objects.filter(
+                    id=Subquery(latest_attempt_id),
+                ).filter(
                     id=submission.id,
-                    status=LearnerSubmission.Status.COMPLETED,
+                    status=submission.status,
+                    content_sha256=submission.content_sha256,
                     submitted_file=file_name,
                     archive_blob_name=(
                         submission.archive_blob_name

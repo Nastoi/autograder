@@ -14,6 +14,11 @@ from submissions.models import LearnerSubmission
 
 from submissions.blob_archive import archive_job_lock
 
+from submissions.archive_policy import (
+    ARCHIVABLE_STATUSES,
+    local_purge_eligibility,
+)
+
 class Command(BaseCommand):
     help = (
         "Remove verified archived PDFs from local storage. "
@@ -110,10 +115,7 @@ class Command(BaseCommand):
                 return False
 
             # Never clear files belonging to active or unresolved attempts.
-            if ref.status not in (
-                LearnerSubmission.Status.COMPLETED,
-                LearnerSubmission.Status.CANCELLED,
-            ):
+            if ref.status not in ARCHIVABLE_STATUSES:
                 return False
 
             # If a historical content hash exists, it must match.
@@ -182,13 +184,11 @@ class Command(BaseCommand):
             LearnerSubmission.objects.filter(
                 id=Subquery(latest_attempt_id),
                 context__cohort__end_date__lte=cutoff,
-                status=LearnerSubmission.Status.COMPLETED,
-                completed_at__lte=completed_cutoff,
+                status__in=ARCHIVABLE_STATUSES,
                 archive_verified_at__isnull=False,
             )
             .filter(
-                Q(requires_faculty_approval=False)
-                | Q(faculty_approved_at__isnull=False)
+                local_purge_eligibility(completed_cutoff)
             )
             .exclude(archive_blob_name="")
             .exclude(submitted_file="")
