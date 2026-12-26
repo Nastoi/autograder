@@ -730,6 +730,8 @@ class InstructorSubmissionOverrideView(
                     status=status.HTTP_409_CONFLICT,
                 )
 
+            source_submission = latest_submission
+
             new_submission = LearnerSubmission.objects.create(
                 context=source_submission.context,
                 learner=source_submission.learner,

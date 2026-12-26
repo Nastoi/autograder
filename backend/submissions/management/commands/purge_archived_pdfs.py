@@ -17,7 +17,8 @@ from submissions.blob_archive import archive_job_lock
 class Command(BaseCommand):
     help = (
         "Remove verified archived PDFs from local storage. "
-        "Preserves submission records and original file references. "
+        "Preserves submission history and latest archive references. "
+        "Clears safely obsolete shared local file references. "
         "Dry-run by default."
     )
 
@@ -80,6 +81,56 @@ class Command(BaseCommand):
 
         return local_hash
 
+    def _shared_references(self, submission):
+        return (
+            LearnerSubmission.objects.filter(
+                submitted_file=submission.submitted_file.name
+            )
+            .exclude(id=submission.id)
+            .select_related("context", "assignment_level")
+            .order_by("id")
+        )
+
+    def _can_clear_shared_references(self, submission, references):
+        for ref in references:
+            if not ref.context_id or not ref.assignment_level_id:
+                return False
+
+            # Must belong to the same attempt history.
+            if (
+                ref.learner_id != submission.learner_id
+                or ref.context.cohort_id != submission.context.cohort_id
+                or ref.assignment_level.assignment_id
+                != submission.assignment_level.assignment_id
+            ):
+                return False
+
+            # Only strictly older attempts may lose their file reference.
+            if ref.attempt_number >= submission.attempt_number:
+                return False
+
+            # Never clear files belonging to active or unresolved attempts.
+            if ref.status not in (
+                LearnerSubmission.Status.COMPLETED,
+                LearnerSubmission.Status.CANCELLED,
+            ):
+                return False
+
+            # If a historical content hash exists, it must match.
+            if (
+                ref.content_sha256
+                and submission.archive_blob_name
+                != f"files/{ref.content_sha256}.pdf"
+            ):
+                return False
+
+            if (
+                ref.archive_blob_name
+                and ref.archive_blob_name != submission.archive_blob_name
+            ):
+                return False
+
+        return True
 
     @archive_job_lock()
     def handle(self, *args, **options):
@@ -170,6 +221,7 @@ class Command(BaseCommand):
         skipped = 0
         failures = 0
         removed_bytes = 0
+        cleared_old_refs = 0
 
         for submission in queryset.iterator(chunk_size=20):
             if selected >= effective_limit:
@@ -194,26 +246,35 @@ class Command(BaseCommand):
                         "PDF path is outside allowed media storage."
                     )
 
-                selected += 1
-
                 file_name = submission.submitted_file.name
                 file_size = path.stat().st_size
+
+                references = list(
+                    self._shared_references(submission)
+                )
+
+                if not self._can_clear_shared_references(
+                    submission, references
+                ):
+                    skipped += 1
+                    self.stdout.write(
+                        f"{submission.id} | "
+                        "Protected shared PDF reference. Skipped."
+                    )
+                    continue
+
+                selected += 1
 
                 self.stdout.write(
                     f"{submission.id} | "
                     f"size={file_size / (1024 * 1024):.2f} MiB"
                 )
 
-                if LearnerSubmission.objects.filter(
-                    submitted_file=file_name
-                ).exclude(id=submission.id).exists():
-                    skipped += 1
-
+                if references:
                     self.stdout.write(
-                        "  Shared PDF reference. Skipped."
+                        f"  Obsolete shared references: "
+                        f"{len(references)}"
                     )
-
-                    continue
 
                 if not apply_cleanup:
                     continue
@@ -247,11 +308,50 @@ class Command(BaseCommand):
                             "Submission changed during verification."
                         )
 
-                    if LearnerSubmission.objects.filter(
-                        submitted_file=file_name
-                    ).exclude(id=submission.id).exists():
+                    reference_queryset = self._shared_references(
+                        current
+                    )
+
+                    locked_references = list(
+                        reference_queryset.select_for_update(
+                            of=("self",),
+                            skip_locked=True,
+                        )
+                    )
+
+                    # Refuse cleanup if any reference could not be locked
+                    # or if the set of references changed.
+                    if {
+                        ref.id for ref in locked_references
+                    } != set(
+                        reference_queryset.values_list("id", flat=True)
+                    ):
+                        skipped += 1
+                        self.stdout.write(
+                            "  Shared references changed or are locked."
+                        )
+                        continue
+
+                    if not self._can_clear_shared_references(
+                        current, locked_references
+                    ):
+                        skipped += 1
+                        self.stdout.write(
+                            "  Protected shared PDF reference. Skipped."
+                        )
+                        continue
+
+                    if not queryset.filter(id=current.id).exists():
                         skipped += 1
                         continue
+
+                    if (
+                        current.content_sha256
+                        and current.content_sha256 != verified_hash
+                    ):
+                        raise RuntimeError(
+                            "Submission hash changed during verification."
+                        )
 
                     if not path.is_file():
                         missing += 1
@@ -262,8 +362,32 @@ class Command(BaseCommand):
                             "Local PDF changed during verification."
                         )
 
+                    if (
+                        path.is_symlink()
+                        or not path.resolve().is_relative_to(media_root)
+                    ):
+                        raise RuntimeError(
+                            "PDF path changed during verification."
+                        )
+
+                    cleared = 0
+
+                    if locked_references:
+                        cleared = LearnerSubmission.objects.filter(
+                            id__in=[
+                                ref.id for ref in locked_references
+                            ],
+                            submitted_file=file_name,
+                        ).update(submitted_file="")
+
+                        if cleared != len(locked_references):
+                            raise RuntimeError(
+                                "Shared references changed during cleanup."
+                            )
+
                     path.unlink()
 
+                    cleared_old_refs += cleared
                     removed += 1
                     removed_bytes += file_size
 
@@ -297,6 +421,9 @@ class Command(BaseCommand):
             f"Skipped submissions: {skipped}"
         )
         self.stdout.write(
+            f"Obsolete local references cleared: {cleared_old_refs}"
+        )
+        self.stdout.write(
             f"REMOVED SIZE: "
             f"{removed_bytes / (1024 * 1024):.2f} MiB"
         )
@@ -304,8 +431,8 @@ class Command(BaseCommand):
             f"Failures: {failures}"
         )
         self.stdout.write(
-            "Database records, file references and "
-            "academic results were retained."
+            "Submission records, academic results and latest "
+            "archive references were retained."
         )
 
         if failures:
